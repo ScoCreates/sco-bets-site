@@ -11,6 +11,40 @@ function getCompletedGamePersistedKey(gameKey) {
   return `completed_game_persisted:${gameKey}`;
 }
 
+function getCompletedGamesCacheKey(sport) {
+  return `completed_games_cache:${sport}`;
+}
+
+function getCompletedGamesCacheVersionKey(sport) {
+  return `completed_games_cache_version:${sport}`;
+}
+
+function getCompletedGamesPendingInvalidationKey(sport) {
+  return `completed_games_pending_invalidation:${sport}`;
+}
+
+async function invalidateCompletedGamesCache(
+  sport,
+  invalidationToken
+) {
+  await redis.eval(
+    `
+      redis.call('INCR', KEYS[2])
+      redis.call('DEL', KEYS[1])
+
+      redis.call('SREM', KEYS[3], ARGV[1])
+
+      return 1
+    `,
+    [
+      getCompletedGamesCacheKey(sport),
+      getCompletedGamesCacheVersionKey(sport),
+      getCompletedGamesPendingInvalidationKey(sport)
+    ],
+    [invalidationToken]
+  );
+}
+
 function getCurrentEspnStatusKey(sport) {
   return `current_espn_status:${sport}`;
 }
@@ -431,6 +465,19 @@ if (rows.length === 0) {
   return;
 }
 
+const invalidationToken =
+  require('node:crypto').randomUUID();
+
+await redis.eval(
+  `
+    redis.call('SADD', KEYS[1], ARGV[1])
+    redis.call('EXPIRE', KEYS[1], 600)
+    return 1
+  `,
+  [getCompletedGamesPendingInvalidationKey(sport)],
+  [invalidationToken]
+);
+
   const { error } = await supabase
   .from('completed_games')
   .upsert(rows, {
@@ -441,6 +488,19 @@ if (rows.length === 0) {
 if (error) {
   throw new Error(
     `Failed to store completed ${sport} games: ` +
+    error.message
+  );
+}
+
+try {
+  await invalidateCompletedGamesCache(
+    sport,
+    invalidationToken
+  );
+} catch (error) {
+  console.error(
+    'COMPLETED GAMES CACHE INVALIDATION FAILED:',
+    sport,
     error.message
   );
 }

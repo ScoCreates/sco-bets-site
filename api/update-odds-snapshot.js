@@ -4,7 +4,10 @@ import { buildOddsPayload } from '../lib/build-odds-payload.js';
 import redis, {
   getOddsSnapshotKey,
   getCurrentEspnStatusKey,
-  getOddsSnapshotScheduleKey
+  getOddsSnapshotScheduleKey,
+  getCompletedGamesCacheKey,
+  getCompletedGamesCacheVersionKey,
+  getCompletedGamesPendingInvalidationKey
 } from '../lib/redis.js';
 
 const DEBUG_SNAPSHOT = true;
@@ -918,7 +921,7 @@ Removed Games: ${removedGames.length ? removedGames.join(' || ') : 'None'}
 function matchesCompletedGame(game, completedGame) {
   const gameStart = Date.parse(game?.commence_time);
   const completedStart = Date.parse(
-    completedGame?.espn_status?.date
+    completedGame?.espn_date
   );
 
   if (
@@ -954,7 +957,7 @@ function matchesCompletedGame(game, completedGame) {
   );
 }
 
-async function loadCompletedGamesForSnapshot(sport) {
+async function loadCompletedGamesFromDatabase(sport) {
   const cutoff = new Date(
     Date.now() - 7 * 24 * 60 * 60 * 1000
   ).toISOString();
@@ -966,7 +969,7 @@ async function loadCompletedGamesForSnapshot(sport) {
     const { data, error } = await supabase
       .from('completed_games')
       .select(
-        'game_key, away_team, home_team, espn_status, completed_at, completed_observed_at'
+        'game_key, away_team, home_team, espn_date:espn_status->>date, completed_at, completed_observed_at'
       )
       .eq('sport', sport)
       .gte('completed_at', cutoff)
@@ -983,6 +986,122 @@ async function loadCompletedGamesForSnapshot(sport) {
 
     if (!data || data.length < pageSize) {
       break;
+    }
+  }
+
+  return completedGames;
+}
+
+async function loadCompletedGamesForSnapshot(sport) {
+  const cacheKey =
+    getCompletedGamesCacheKey(sport);
+
+  const versionKey =
+    getCompletedGamesCacheVersionKey(sport);
+
+  const cutoff =
+    Date.now() - 7 * 24 * 60 * 60 * 1000;
+
+  let cacheVersion = null;
+
+  try {
+    const [cached, version, pendingInvalidation] =
+      await redis.eval(
+        `
+          return {
+            redis.call('GET', KEYS[1]) or false,
+            redis.call('GET', KEYS[2]) or '0',
+            redis.call('EXISTS', KEYS[3])
+          }
+        `,
+        [
+          cacheKey,
+          versionKey,
+          getCompletedGamesPendingInvalidationKey(sport)
+        ],
+        []
+      );
+
+    cacheVersion = String(version ?? 0);
+
+    if (Number(pendingInvalidation) === 1) {
+      return loadCompletedGamesFromDatabase(sport);
+    }
+
+    if (
+      cached &&
+      String(cached.version) === cacheVersion &&
+      Array.isArray(cached.games)
+    ) {
+      return cached.games.filter(game =>
+        Date.parse(game.completed_at) >= cutoff
+      );
+    }
+  } catch (error) {
+    cacheVersion = null;
+
+    console.warn(
+      'COMPLETED GAMES CACHE READ FAILED:',
+      sport,
+      error.message
+    );
+  }
+
+  const completedGames =
+    await loadCompletedGamesFromDatabase(sport);
+
+  if (cacheVersion !== null) {
+    try {
+      const cacheStored = await redis.eval(
+        `
+          local currentVersion =
+            redis.call('GET', KEYS[2]) or '0'
+
+          if currentVersion ~= ARGV[1] then
+            return 0
+          end
+
+          if redis.call('EXISTS', KEYS[3]) == 1 then
+            return 0
+          end
+
+          redis.call(
+            'SET',
+            KEYS[1],
+            ARGV[2],
+            'EX',
+            300
+          )
+
+          return 1
+        `,
+        [
+          cacheKey,
+          versionKey,
+          getCompletedGamesPendingInvalidationKey(sport)
+        ],
+        [
+          cacheVersion,
+          JSON.stringify({
+            version: cacheVersion,
+            games: completedGames
+          })
+        ]
+      );
+      if (Number(cacheStored) === 0) {
+        console.log(
+          'COMPLETED GAMES CACHE VERSION CHANGED:',
+          sport
+        );
+
+        return loadCompletedGamesFromDatabase(sport);
+      }
+    } catch (error) {
+      console.warn(
+        'COMPLETED GAMES CACHE WRITE FAILED:',
+        sport,
+        error.message
+      );
     }
   }
 
